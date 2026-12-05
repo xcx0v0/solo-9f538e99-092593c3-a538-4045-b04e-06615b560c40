@@ -20,6 +20,17 @@
 把 h[n] 卷进来，使该列分数偏离原宽单算结果。每层卷积前把该层输入
 缓冲的 [n, W) 清零后，[0, n) 各列的计算邻域与原宽单算逐元素相同，
 分数因此严格一致（tests/test_model.py 中有正反两组对照）。
+
+两段布局（省工作区）
+--------------------
+换宽料时行宽 n 可能让三段（3n 个元素）放不进工作区。此时单子可勾选
+「省工作区」：只切两段原宽缓冲（2n 个元素），第一段先存输入、第二
+层算完前被输出复用，第二段存中间层。两段布局 W == n，没有闲置区，
+两层卷积的补零边界天然落在原宽两端，分数与原宽单算逐列一致。
+
+两段路径中随行宽增长的卷积缓冲只用区内这两段：卷积改为逐列循环
+（``_conv3_padded_into``），直接写进目标段，不在区外申请任何
+O(n) 临时缓冲——用时间换空间，这正是"省工作区"的含义。
 """
 
 from __future__ import annotations
@@ -42,6 +53,24 @@ def _conv3_padded(x: np.ndarray, kernel: np.ndarray) -> np.ndarray:
     padded = np.concatenate(([0.0], x, [0.0]))
     windows = np.lib.stride_tricks.sliding_window_view(padded, KERNEL_WIDTH)
     return windows @ kernel
+
+
+def _conv3_padded_into(src: np.ndarray, dst: np.ndarray, kernel: np.ndarray) -> None:
+    """与 ``_conv3_padded`` 相同的补零卷积，结果直接写进 ``dst``。
+
+    供两段布局使用：逐列循环、只用 O(1) 暂存，不在工作区两段之外
+    申请任何随行宽增长的缓冲。``src`` 与 ``dst`` 必须是两个不同
+    的缓冲（两段布局里分别是 io 段与中间段，互不重叠）。
+    """
+    assert src.shape == dst.shape and src is not dst
+    n = src.shape[0]
+    k0, k1, k2 = float(kernel[0]), float(kernel[1]), float(kernel[2])
+    prev = 0.0  # src[j-1]，左端补零
+    cur = float(src[0])
+    for j in range(n):
+        nxt = float(src[j + 1]) if j + 1 < n else 0.0  # 右端补零
+        dst[j] = k0 * prev + k1 * cur + k2 * nxt
+        prev, cur = cur, nxt
 
 
 def score_standalone(row: np.ndarray) -> np.ndarray:
@@ -78,3 +107,20 @@ def score_in_workspace(
     """在宽度 W（W >= width）的工作区缓冲内按全宽跑完两层。"""
     layer1(input_buf, hidden_buf, width)
     return layer2(hidden_buf, output_buf, width)
+
+
+def score_compact_in_workspace(
+    io_buf: np.ndarray,
+    hidden_buf: np.ndarray,
+    width: int,
+) -> np.ndarray:
+    """两段布局（省工作区）：只用 io / 中间两段原宽缓冲跑完两层。
+
+    io_buf 进入时存灰度行（W == width，无闲置列）；第一层 io -> 中间段，
+    之后输入不再被需要，第二层把输出写回 io 段复用。两层都在原宽两端
+    补零，返回的 width 列分数与 ``score_standalone`` 逐列一致。
+    """
+    assert io_buf.shape[0] == width and hidden_buf.shape[0] == width
+    _conv3_padded_into(io_buf, hidden_buf, KERNEL_1)
+    _conv3_padded_into(hidden_buf, io_buf, KERNEL_2)  # 输出复用输入段
+    return io_buf[:width].copy()

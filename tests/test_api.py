@@ -74,3 +74,52 @@ def test_clear_history(client):
     client.post("/api/clear")
     jobs = client.get("/api/status").get_json()["jobs"]
     assert [j["id"] for j in jobs] == [r2.get_json()["id"]]
+
+
+# --------------------------------------------------------------------- #
+# 省工作区（两段布局）
+# --------------------------------------------------------------------- #
+def test_economy_submit_gets_compact_layout_in_tight_pool(client):
+    # 池 30 元素：第一单占 [0,18)，余 12；宽 6 三段需 18 放不下，两段需 12 刚好
+    r1 = client.post("/api/jobs", json={"row": list(range(5))})
+    assert r1.get_json()["layout"] == "wide3"
+    r2 = client.post("/api/jobs", json={"row": list(range(6)), "economy": True})
+    assert r2.status_code == 201
+    job = r2.get_json()
+    assert job["economy"] is True
+    assert job["layout"] == "compact2"
+    assert job["segments"] == 2
+    assert job["held_bytes"] == 12 * 8 and job["idle_bytes"] == 0
+    assert job["region_start"] == 18 and job["region_end"] == 30
+
+    r3 = client.post(f"/api/jobs/{job['id']}/resume")
+    assert r3.status_code == 200 and r3.get_json()["state"] == "done"
+    np.testing.assert_allclose(
+        r3.get_json()["scores"], score_standalone(np.arange(6, dtype=np.float64))
+    )
+    # 布局作为实跑记录保留，占用已释放
+    done = r3.get_json()
+    assert done["layout"] == "compact2" and done["held_bytes"] == 0
+
+
+def test_economy_wide_row_fits_only_with_two_segments(client):
+    # 宽 15：三段 45*8 超限退回；勾省工作区后两段 30*8 刚好装下
+    r_normal = client.post("/api/jobs", json={"row": list(range(15))})
+    assert r_normal.status_code == 422
+    r_eco = client.post("/api/jobs", json={"row": list(range(15)), "economy": True})
+    assert r_eco.status_code == 201
+    assert r_eco.get_json()["layout"] == "compact2"
+    assert r_eco.get_json()["compute_width"] == 15
+
+
+def test_economy_over_limit_rejected_422(client):
+    r = client.post("/api/jobs", json={"row": list(range(16)), "economy": True})
+    assert r.status_code == 422  # 2*16*8=256 > 240，两段也放不下
+    assert "超过工作区上限" in r.get_json()["error"]
+    assert client.get("/api/status").get_json()["used_bytes"] == 0
+
+
+def test_economy_defaults_to_off(client):
+    r = client.post("/api/jobs", json={"row": [1.0, 2.0]})
+    assert r.get_json()["economy"] is False
+    assert r.get_json()["layout"] == "wide3"

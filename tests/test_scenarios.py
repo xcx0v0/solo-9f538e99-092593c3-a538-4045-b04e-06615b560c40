@@ -5,6 +5,9 @@
 场景二：宽区空闲时先暂停短行、再提交长行——短行只切走按需的一段，
         长行若在剩余空闲里放得下应并行 READY；若总量不够则 QUEUED，
         短行继续并释放后自动安置。另外覆盖"单独放不下即退回"。
+场景三：换宽料——宽行三段放不下、两段能放。勾选「省工作区」的单
+        按两段布局拿区，与普通三段单混跑；区段释放复用后重查原单
+        仍拿到同一份分数。
 """
 
 import threading
@@ -91,3 +94,50 @@ def test_scenario2_pause_short_then_submit_long():
         pass
     rejected = [j for j in mgr.snapshot()["jobs"] if j["state"] == "rejected"]
     assert len(rejected) == 1
+
+
+def test_scenario3_wide_material_mixed_layouts():
+    mgr = WorkspaceManager(480)  # 60 元素：三段最大宽 20，两段最大宽 30
+    rng = np.random.default_rng(2024)
+
+    # 1) 换宽料：n=24 的宽行三段需 72*8 超限，两段 48*8 可行
+    wide_row = rng.integers(0, 100, size=24).astype(np.float64)
+    try:
+        mgr.submit(wide_row)  # 不勾省工作区 → 退回
+        raise AssertionError("三段放不下应退回")
+    except WorkspaceFullError:
+        pass
+    wide = mgr.submit(wide_row, economy=True)  # 勾上 → 两段布局独占整池
+    assert wide.state == JobState.READY
+    assert wide.layout == "compact2" and wide.compute_width == 24
+    assert wide.held_bytes == 48 * 8 and wide.idle_bytes == 0
+
+    # 2) 宽单暂停期间，普通单暂时放不下 → 排队
+    queued = mgr.submit(np.arange(6, dtype=np.float64))  # 需 15 元素 > 余 12
+    assert queued.state == JobState.QUEUED
+
+    # 3) 宽单出分（两段路径）→ 释放整池 → 排队单自动安置为三段
+    wide_done = mgr.resume(wide.id)
+    np.testing.assert_allclose(
+        np.asarray(wide_done.scores), score_standalone(wide_row),
+        rtol=1e-12, atol=1e-12,
+    )
+    assert queued.state == JobState.READY and queued.layout == "wide3"
+
+    # 4) 再来一张普通单复用宽单原来的区段，两种布局各自出分
+    other = mgr.submit(np.arange(9, dtype=np.float64))
+    assert other.state == JobState.READY and other.layout == "wide3"
+    np.testing.assert_allclose(
+        np.asarray(mgr.resume(queued.id).scores),
+        score_standalone(np.arange(6, dtype=np.float64)),
+    )
+    np.testing.assert_allclose(
+        np.asarray(mgr.resume(other.id).scores),
+        score_standalone(np.arange(9, dtype=np.float64)),
+    )
+
+    # 5) 区段已被复用覆写，重查宽单仍拿到同一份分数
+    assert mgr.resume(wide.id).scores == wide_done.scores
+    snap = mgr.snapshot()
+    assert snap["used_bytes"] == 0
+    assert snap["free_regions_elements"] == [[0, 60]]

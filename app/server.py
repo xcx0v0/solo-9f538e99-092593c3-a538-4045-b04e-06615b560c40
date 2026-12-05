@@ -4,8 +4,12 @@
 ------------------------------------
 1. POST /api/jobs 提交灰度行 → 只完成分配，不推理，单子停在 READY
    （或 QUEUED 等区 / REJECTED 退回），相当于"拿到工作区后暂停"；
+   勾选「省工作区」（body 带 "economy": true）的单子最小需求降为
+   两段原宽缓冲：放得下两段即拿区，放得下三段时沿用原三段路径；
 2. POST /api/jobs/<id>/resume 继续该单，跑完两层卷积后释放区段；
-3. 页面展示各单状态、原宽、实算宽度、工作区占用（含闲置字节）与分配次数。
+   分数落存在单据上，区段被其他单复用后重查仍返回同一份分数；
+3. 页面展示各单状态、布局（三段/两段）、原宽、实算宽度、工作区占用
+   （含闲置字节）与分配次数。
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ def create_app(workspace_bytes: int | None = None) -> Flask:
             "index.html",
             limit=manager.total_bytes,
             max_width=manager.total_bytes // (3 * 8),
+            max_width_economy=manager.total_bytes // (2 * 8),
         )
 
     @app.get("/api/status")
@@ -63,8 +68,10 @@ def create_app(workspace_bytes: int | None = None) -> Flask:
     @app.post("/api/jobs")
     def submit_job():
         try:
-            row = _parse_row(request.get_json(force=True, silent=True) or {})
-            job = manager.submit(row)
+            payload = request.get_json(force=True, silent=True) or {}
+            row = _parse_row(payload)
+            economy = bool(payload.get("economy", False))
+            job = manager.submit(row, economy=economy)
         except WorkspaceFullError as exc:
             # 单独也放不下：退回，HTTP 422
             return jsonify({"error": str(exc)}), 422

@@ -48,28 +48,34 @@
         <button type="button" onclick="genRandom()">随机灰度行</button>
       </div>
       <div class="row">
+        <label style="display:flex;align-items:center;gap:6px;margin:0;color:#1f2328">
+          <input type="checkbox" id="economy"> 省工作区（两段布局：有空闲区段放得下两段原宽缓冲即拿区）
+        </label>
+      </div>
+      <div class="row">
         <button class="primary" onclick="submitJob()">提交（拿区后暂停）</button>
         <button type="button" onclick="clearHistory()">清理已结束单</button>
       </div>
       <div id="msg"></div>
       <p class="hint">
-        工作区总上限 <b>{{ limit }}</b> 字节，单照最大宽度 <b>{{ max_width }}</b>
-        （需 3 段 float64：输入/中间/输出）。<br>
-        单独放不下 → 直接退回；暂时放不下 → 排队，其他单释放后自动安置。
+        工作区总上限 <b>{{ limit }}</b> 字节：三段布局单照最大宽度 <b>{{ max_width }}</b>，
+        「省工作区」两段布局最大宽度 <b>{{ max_width_economy }}</b>。<br>
+        单独放不下 → 直接退回；暂时放不下 → 排队，其他单释放后自动安置。<br>
+        省工作区单：区段放得下三段时沿用原三段路径；只够两段时按两段布局（输出复用输入段）。
       </p>
     </div>
     <div class="card" style="margin-top:16px">
       <h2>工作区占用</h2>
       <div class="bar"><div id="bar" style="width:0%"></div></div>
       <div class="kv" id="ws"></div>
-      <p class="hint">占用含各单的闲置区（拿到的区段比行宽更宽的部分）。</p>
+      <p class="hint">占用含各单的闲置区（三段布局拿到的区段比行宽更宽的部分）；两段布局无闲置区。</p>
     </div>
   </div>
   <div class="card">
     <h2>单据列表（每 2 秒自动刷新）</h2>
     <table>
       <thead><tr>
-        <th>单号</th><th>状态</th><th>原宽 n</th><th>实算宽 W</th>
+        <th>单号</th><th>状态</th><th>布局 · 区段</th><th>原宽 n</th><th>实算宽 W</th>
         <th>需求/独占/闲置 (字节)</th><th>分配次数</th><th>原宽各列分数</th><th></th>
       </tr></thead>
       <tbody id="jobs"></tbody>
@@ -89,7 +95,7 @@ async function submitJob() {
   if (!row) { setMsg("请先填写灰度行", false); return; }
   const resp = await fetch("/api/jobs", {
     method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({row})
+    body: JSON.stringify({row, economy: $("economy").checked})
   });
   const data = await resp.json();
   setMsg(resp.ok ? `已提交 ${data.id}：${data.state}` : "提交失败：" + data.error, resp.ok);
@@ -109,6 +115,16 @@ function fmtScores(s) {
   const t = s.map(v => v.toFixed(4)).join(", ");
   return t.length > 90 ? t.slice(0, 90) + " …" : t;
 }
+function fmtLayout(j) {
+  const tag = j.economy ? "省·" : "";
+  if (j.layout) {
+    const name = j.layout === "compact2" ? "两段" : "三段";
+    const seg = j.region_start != null ? ` [${j.region_start},${j.region_end})` : "";
+    return tag + name + seg;
+  }
+  if (j.state === "queued") return tag + "等区";
+  return j.economy ? "省" : "—";
+}
 function render(data) {
   const used = data.used_bytes, total = data.total_bytes;
   $("bar").style.width = (100 * used / total).toFixed(1) + "%";
@@ -121,13 +137,14 @@ function render(data) {
     <tr>
       <td>${j.id}</td>
       <td><span class="pill s-${j.state}">${j.state}</span></td>
+      <td>${fmtLayout(j)}</td>
       <td>${j.width}</td>
       <td>${j.compute_width ?? "—"}</td>
       <td>${j.required_bytes} / ${j.held_bytes} / ${j.idle_bytes}</td>
       <td>${j.allocations}</td>
       <td class="scores">${fmtScores(j.scores)}</td>
       <td>${(j.state==="ready"||j.state==="queued") ? `<button onclick="resume('${j.id}')">继续</button>` : ""}</td>
-    </tr>`).join("") || `<tr><td colspan="8" style="color:#57606a">暂无单据</td></tr>`;
+    </tr>`).join("") || `<tr><td colspan="9" style="color:#57606a">暂无单据</td></tr>`;
 }
 async function refresh() {
   try { render(await (await fetch("/api/status")).json()); } catch (e) { /* 刷新失败静默 */ }

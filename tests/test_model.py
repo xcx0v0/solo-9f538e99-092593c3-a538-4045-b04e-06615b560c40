@@ -1,4 +1,8 @@
-"""模型一致性：宽区全宽计算的原宽各列分数 == 原宽单算。"""
+"""模型一致性：宽区全宽计算的原宽各列分数 == 原宽单算。
+
+另覆盖两段布局（省工作区）：只用 io / 中间两段原宽缓冲，输出复用
+输入段，两层补零边界保持在原宽两端，分数同样须与原宽单算逐列一致。
+"""
 
 import numpy as np
 
@@ -6,6 +10,7 @@ from app.model import (
     KERNEL_1,
     KERNEL_2,
     _conv3_padded,
+    score_compact_in_workspace,
     score_in_workspace,
     score_standalone,
 )
@@ -69,3 +74,40 @@ def test_leftmost_and_rightmost_columns_use_zero_padding():
     h = _conv3_padded(row, KERNEL_1)
     assert h[0] == row[0] * KERNEL_1[1] + row[1] * KERNEL_1[2]
     assert h[-1] == row[-2] * KERNEL_1[0] + row[-1] * KERNEL_1[1]
+
+
+def test_compact_two_segment_matches_standalone():
+    """两段布局：各种行宽下分数与原宽单算逐列一致。"""
+    rng = np.random.default_rng(21)
+    for n in (1, 2, 3, 5, 8, 17, 33, 50):
+        row = rng.integers(0, 100, size=n).astype(np.float64)
+        io_buf = row.copy()
+        hid_buf = np.zeros(n)
+        scores = score_compact_in_workspace(io_buf, hid_buf, n)
+        assert scores.shape == (n,)
+        np.testing.assert_allclose(
+            scores, score_standalone(row), rtol=1e-12, atol=1e-12,
+            err_msg=f"n={n} 两段布局分数与原宽单算不一致",
+        )
+
+
+def test_compact_reuses_input_segment_as_output():
+    """两段布局：中间段即第一层结果，输出写回 io（原输入）段。"""
+    row = np.array([3.0, -1.0, 4.0, 1.5, -2.0])
+    io_buf = row.copy()
+    hid_buf = np.zeros(5)
+    scores = score_compact_in_workspace(io_buf, hid_buf, 5)
+    # 中间段保留第一层（原宽补零）结果
+    np.testing.assert_allclose(hid_buf, _conv3_padded(row, KERNEL_1))
+    # 输出复用输入段：io 段内容即返回的分数
+    np.testing.assert_allclose(io_buf, scores)
+    np.testing.assert_allclose(scores, score_standalone(row))
+
+
+def test_compact_boundary_columns_keep_original_zero_padding():
+    """两段布局两端补零边界：首列不见 x[-1]，末列不见 x[n]。"""
+    row = np.array([7.0, -3.0, 2.0, 11.0])
+    io_buf = row.copy()
+    scores = score_compact_in_workspace(io_buf, np.zeros(4), 4)
+    # 与"截断到原宽"的基准逐列相同：边界外没有任何数据被卷进来
+    np.testing.assert_allclose(scores[[0, -1]], score_standalone(row)[[0, -1]])

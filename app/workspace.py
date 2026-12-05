@@ -7,19 +7,26 @@
 
 分配规则（按需切分、first-fit）
 ------------------------------
-* 一张单子需要 3 段等长缓冲（输入、中间、输出），每段宽度为行宽 n，
+* 普通单需要 3 段等长缓冲（输入、中间、输出），每段宽度为行宽 n，
   需求字节 = 3 * n * 8；
-* 取第一个能容下需求的空闲区段，**按需切出 3n 个元素**给该单独占，
+* 勾选「省工作区」的单子最小需求为 2 段原宽缓冲（2 * n * 8）：
+  只要有一个空闲区段放得下两段即拿区；区段同时也放得下三段时，
+  沿用原三段卷积路径（布局 wide3），否则按两段布局 compact2 切
+  恰好 2n 个元素。两段路径中随行宽增长的卷积缓冲只用区内这两段
+  （输出复用输入段），见 model.score_compact_in_workspace；
+* 取第一个能容下需求的空闲区段，**按需切出**相应元素给该单独占，
   区段余量留在空闲池，其他单照常用——所以一个单暂停期间，放得下的
   其他单可以并行分到别处；
 * 工作区是固定字节上限的裸缓冲，短行借用的"更宽工作区"指被分到的
-  物理区段：切给它的 3W 个元素全部独占（W 即实算宽度，W >= n）。
-  当分配粒度/上游切分使 W > n 时，右侧 [n, W) 为闲置区；闲置区在
-  占用期间其他单不能用，字节照样记在该单头上；
-* 放不下分两种：
+  物理区段：三段布局下切给它的 3W 个元素全部独占（W 即实算宽度，
+  W >= n）。当分配粒度/上游切分使 W > n 时，右侧 [n, W) 为闲置区；
+  闲置区在占用期间其他单不能用，字节照样记在该单头上。两段布局
+  W == n，没有闲置区；
+* 放不下分两种（按该单最小需求判断：普通单 3 段、省工作区单 2 段）：
   - 需求本身超过工作区总上限（单独也放不下）→ 直接退回 REJECTED；
   - 总量够但当前被占满（暂时放不下）→ 进队列 QUEUED 等待；
-* 单子释放后相邻空闲区段合并，宽区可被后续短行/长行复用。
+* 单子释放后相邻空闲区段合并，宽区可被后续短行/长行复用；已完成的
+  单子分数落存在单据上，区段被复用覆写后重查仍返回同一份分数。
 
 状态机
 ------
@@ -43,6 +50,11 @@ from . import model
 _DTYPE = np.dtype(np.float64)
 _ITEM_BYTES = _DTYPE.itemsize  # 8
 
+# 布局：三段宽区（原卷积路径）/ 两段原宽（省工作区，输出复用输入段）
+LAYOUT_WIDE3 = "wide3"
+LAYOUT_COMPACT2 = "compact2"
+_LAYOUT_SEGMENTS = {LAYOUT_WIDE3: 3, LAYOUT_COMPACT2: 2}
+
 
 class JobState(str, Enum):
     QUEUED = "queued"
@@ -56,29 +68,42 @@ class JobState(str, Enum):
 class Job:
     id: str
     width: int                     # 灰度行原宽 n
-    required_bytes: int            # 实占需求 3*n*8
+    required_bytes: int            # 最小需求：普通单 3*n*8，省工作区单 2*n*8
     row: np.ndarray                # 排队期间暂存的灰度行拷贝
+    economy: bool = False          # 提交时勾选「省工作区」
     state: JobState = JobState.QUEUED
+    layout: Optional[str] = None       # 实际布局：wide3 / compact2（拿到区后确定）
     region_start: Optional[int] = None   # 区段起点（元素下标）
     region_end: Optional[int] = None     # 区段终点（元素下标，不含）
-    compute_width: Optional[int] = None  # 实算宽度 W（区段全宽，W >= n）
-    held_bytes: int = 0            # 独占字节数（含闲置区）
+    compute_width: Optional[int] = None  # 实算宽度 W（三段为区段全宽，两段 == n）
+    held_bytes: int = 0            # 当前独占字节数（含闲置区；释放后归零）
     allocations: int = 0           # 该单累计分配次数
     scores: Optional[list[float]] = None
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
     @property
+    def segments(self) -> Optional[int]:
+        """实际布局的段数（3 或 2），未拿到区时为 None。"""
+        return _LAYOUT_SEGMENTS.get(self.layout or "")
+
+    @property
     def idle_bytes(self) -> int:
-        """闲置区字节：独占区段里超出本单实占需求的部分。"""
-        return max(0, self.held_bytes - self.required_bytes)
+        """闲置区字节：独占区段里超出本布局实占需求的部分。"""
+        seg = self.segments or 0
+        return max(0, self.held_bytes - seg * self.width * _ITEM_BYTES)
 
     def to_dict(self) -> dict:
         return {
             "id": self.id,
             "state": self.state.value,
+            "economy": self.economy,
+            "layout": self.layout,
+            "segments": self.segments,
             "width": self.width,
             "compute_width": self.compute_width,
+            "region_start": self.region_start,
+            "region_end": self.region_end,
             "required_bytes": self.required_bytes,
             "held_bytes": self.held_bytes,
             "idle_bytes": self.idle_bytes,
@@ -96,9 +121,11 @@ class WorkspaceFullError(ValueError):
 class WorkspaceManager:
     """整块 float64 工作区上的独占式区段分配器。
 
-    分配粒度为"每段缓冲若干列、三段等长"。短行所在空闲区段若还容得下
-    额外一列，就按 n+1 列（W=n+1）切给它——即短行借更宽的工作区按全宽
-    W 计算，多出的一列为闲置区；放不下额外列时退回精确 n 列。
+    普通单按"每段缓冲若干列、三段等长"切分；勾选「省工作区」的单
+    先按三段尝试、区段不够三段但够两段时退为两段布局（恰好 2n 个
+    元素）。三段布局下，短行所在空闲区段若还容得下额外一列，就按
+    n+1 列（W=n+1）切给它——即短行借更宽的工作区按全宽 W 计算，
+    多出的一列为闲置区；放不下额外列时退回精确 n 列。
     """
 
     def __init__(self, total_bytes: int):
@@ -140,19 +167,27 @@ class WorkspaceManager:
     # 分配 / 释放（调用方须持锁）
     # ------------------------------------------------------------------ #
     def _try_allocate_locked(self, job: Job) -> bool:
-        need = 3 * job.width
+        n = job.width
+        min_need = (2 if job.economy else 3) * n
         for idx, (start, end) in enumerate(self._free):
             region_len = end - start
-            if region_len < need:
+            if region_len < min_need:
                 continue
-            # 借宽区：容得下额外一列就按 n+1 列独占，余量留空闲池
-            compute_width = job.width + 1 if region_len >= need + 3 else job.width
-            take = 3 * compute_width
+            if region_len >= 3 * n:
+                # 三段放得下：沿用原卷积路径（含"容得下就借宽一列"的老规则）
+                layout = LAYOUT_WIDE3
+                compute_width = n + 1 if region_len >= 3 * n + 3 else n
+            else:
+                # 只放得下两段：省工作区布局，恰好两段原宽缓冲，W == n
+                layout = LAYOUT_COMPACT2
+                compute_width = n
+            take = _LAYOUT_SEGMENTS[layout] * compute_width
             alloc_end = start + take
             if alloc_end < end:
                 self._free[idx] = (alloc_end, end)
             else:
                 self._free.pop(idx)
+            job.layout = layout
             job.region_start, job.region_end = start, alloc_end
             job.held_bytes = take * _ITEM_BYTES
             job.compute_width = compute_width
@@ -178,8 +213,8 @@ class WorkspaceManager:
                 merged.append((start, end))
         self._free = merged
         job.region_start = job.region_end = None
-        job.compute_width = None
         job.held_bytes = 0
+        # layout / compute_width 保留为该单的实跑记录，供页面与重查展示
 
     def _dispatch_locked(self) -> None:
         """按提交顺序扫一遍队列，能放的立刻放，不做队头阻塞。"""
@@ -192,41 +227,54 @@ class WorkspaceManager:
         self._cond.notify_all()
 
     def _buffers_for(self, job: Job) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """取单子独占区段内的输入 / 中间 / 输出三段视图，宽度均为 W。"""
+        """取单子独占区段内的缓冲视图。
+
+        三段布局：输入 / 中间 / 输出各 W 列；两段布局：io 段（先输入、
+        后输出）+ 中间段各 n 列，输出视图即输入段本身。
+        """
         assert job.region_start is not None and job.compute_width is not None
         start, w = job.region_start, job.compute_width
         in_buf = self.base[start : start + w]
         hid_buf = self.base[start + w : start + 2 * w]
-        out_buf = self.base[start + 2 * w : start + 3 * w]
+        if job.layout == LAYOUT_COMPACT2:
+            out_buf = in_buf  # 两段布局：第二层输出写回输入段复用
+        else:
+            out_buf = self.base[start + 2 * w : start + 3 * w]
         return in_buf, hid_buf, out_buf
 
     # ------------------------------------------------------------------ #
     # 对外动作
     # ------------------------------------------------------------------ #
-    def submit(self, row: np.ndarray) -> Job:
-        """提交一张灰度行单；立即返回，状态为 READY 或 QUEUED/REJECTED。"""
+    def submit(self, row: np.ndarray, economy: bool = False) -> Job:
+        """提交一张灰度行单；立即返回，状态为 READY 或 QUEUED/REJECTED。
+
+        economy=True 即勾选「省工作区」：最小需求降为两段原宽缓冲，
+        放得下两段即拿区，放得下三段时沿用原三段卷积路径。
+        """
         arr = np.asarray(row, dtype=np.float64)
         if arr.ndim != 1 or arr.size == 0:
             raise ValueError("灰度行必须是非空一维数组")
         if not np.isfinite(arr).all():
             raise ValueError("灰度行含非有限值")
         width = int(arr.size)
-        required = 3 * width * _ITEM_BYTES
+        required = (2 if economy else 3) * width * _ITEM_BYTES
 
         job = Job(
             id=uuid.uuid4().hex[:12],
             width=width,
             required_bytes=required,
             row=arr.copy(),
+            economy=economy,
         )
         with self._cond:
-            # 单独也放不下 → 直接退回
+            # 单独也放不下（按该单最小需求）→ 直接退回
             if required > self.total_bytes:
                 job.state = JobState.REJECTED
                 job.updated_at = time.time()
                 self._jobs[job.id] = job
+                mode = "省工作区两段布局" if economy else "三段布局"
                 raise WorkspaceFullError(
-                    f"需求 {required} 字节超过工作区上限 {self.total_bytes} 字节"
+                    f"{mode}需求 {required} 字节超过工作区上限 {self.total_bytes} 字节"
                 )
             self._jobs[job.id] = job
             self._dispatch_locked()
@@ -250,12 +298,14 @@ class WorkspaceManager:
             job.state = JobState.RUNNING
             job.updated_at = time.time()
             in_buf, hid_buf, out_buf = self._buffers_for(job)
-            width, compute_width = job.width, job.compute_width
+            width, compute_width, layout = job.width, job.compute_width, job.layout
 
-        # 推理在锁外跑：区段为本单独占，视图与其他单互不相交
-        scores = model.score_in_workspace(
-            in_buf, hid_buf, out_buf, width
-        )
+        # 推理在锁外跑：区段为本单独占，视图与其他单互不相交，
+        # 独占区段都够用的单（含两种布局混跑）可并行出分
+        if layout == LAYOUT_COMPACT2:
+            scores = model.score_compact_in_workspace(in_buf, hid_buf, width)
+        else:
+            scores = model.score_in_workspace(in_buf, hid_buf, out_buf, width)
         assert compute_width is not None and scores.shape == (width,)
 
         with self._cond:
